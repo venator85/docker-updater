@@ -3,6 +3,19 @@ set -e
 
 VERSION="3"
 
+VERBOSE=false
+while getopts ":v" OPTION; do
+    case "$OPTION" in
+        v) VERBOSE=true ;;
+        *) echo "Usage: $0 [-v]" >&2; exit 2 ;;
+    esac
+done
+shift "$((OPTIND - 1))"
+if [ "$#" -ne 0 ]; then
+    echo "Usage: $0 [-v]" >&2
+    exit 2
+fi
+
 CONFIG_DIR="$HOME/.config/docker-updater"
 
 MAIL_CONF="$CONFIG_DIR/mail.conf"
@@ -26,75 +39,123 @@ fi
 
 LOGFILE="/tmp/docker-updater.log"
 
-echo "===== docker-updater version $VERSION @ $(hostname) =====" > "$LOGFILE"
-echo -e "$(date)\n" >> "$LOGFILE"
+# Redirect once so command errors and project exit statuses stay intact.
+exec 3>&1 4>&2
+if [ "$VERBOSE" = true ]; then
+    exec > >(tee "$LOGFILE" >&3) 2>&1
+    LOG_PID=$!
+else
+    exec > "$LOGFILE" 2>&1
+fi
 
-UPDATED=false
+echo "===== docker-updater version $VERSION @ $(hostname) ====="
+echo -e "$(date)\n"
+
 GLOBALLY_UPDATED=false
+ERRORS=false
 
-while IFS= read -r COMPOSE_PATH; do
-    # Ignore empty lines and comments
-    [[ -z "$COMPOSE_PATH" || "$COMPOSE_PATH" =~ ^# ]] && continue
+update_project() {
+    cd "$(dirname "$COMPOSE_FILE")" || return
+    COMPOSE_CONFIG=$(docker compose -f "$COMPOSE_FILE" config) || return
+    IMAGES=$(printf '%s\n' "$COMPOSE_CONFIG" | awk '/image:/ {print $2}')
 
-    if [ -d "$COMPOSE_PATH" ]; then
-        COMPOSE_FILE="$COMPOSE_PATH/docker-compose.yml"
-        if [ -f "$COMPOSE_FILE" ]; then
-            cd "$COMPOSE_PATH"
-        else
-            echo "!! docker-compose.yml not found in directory $COMPOSE_PATH, skipping" >> "$LOGFILE"
-            continue
-        fi
-    elif [ -f "$COMPOSE_PATH" ]; then
-        COMPOSE_FILE="$COMPOSE_PATH"
-        cd "$(dirname "$COMPOSE_FILE")"
-    else
-        echo "!! $COMPOSE_PATH not found, skipping" >> "$LOGFILE"
-        continue
+    # Keep the original running state if a restart fails after compose down.
+    if [ "$STACK_RUNNING" = unknown ]; then
+        RUNNING_CONTAINERS=$(docker compose -f "$COMPOSE_FILE" ps -q) || return
+        STACK_RUNNING=false
+        [ -z "$RUNNING_CONTAINERS" ] || STACK_RUNNING=true
     fi
-
-    IMAGES=$(docker compose -f "$COMPOSE_FILE" config | awk '/image:/ {print $2}')
-
-    STACK_RUNNING=false
-    if [ -n "$(docker compose -f "$COMPOSE_FILE" ps -q)" ]; then
-        STACK_RUNNING=true
-    fi
-
-    UPDATED=false
 
     for IMAGE in $IMAGES; do
-        echo -e "\n~~ Checking updates for $IMAGE" >> "$LOGFILE"
-        BEFORE=$(docker images --format '{{.Repository}}:{{.Tag}}@{{.Digest}}' | grep "^$IMAGE" || true)
-        docker pull "$IMAGE" > /dev/null 2>&1
-        AFTER=$(docker images --format '{{.Repository}}:{{.Tag}}@{{.Digest}}' | grep "^$IMAGE" || true)
+        echo -e "\n~~ Checking updates for $IMAGE"
+        BEFORE_IMAGES=$(docker images --format '{{.Repository}}:{{.Tag}}@{{.Digest}}') || return
+        BEFORE=$(printf '%s\n' "$BEFORE_IMAGES" | grep "^$IMAGE" || true)
+        docker pull "$IMAGE" || return
+        AFTER_IMAGES=$(docker images --format '{{.Repository}}:{{.Tag}}@{{.Digest}}') || return
+        AFTER=$(printf '%s\n' "$AFTER_IMAGES" | grep "^$IMAGE" || true)
 
         if [[ "$BEFORE" != "$AFTER" ]]; then
-            echo "!! Image $IMAGE updated" >> "$LOGFILE"
+            echo "!! Image $IMAGE updated"
             UPDATED=true
             GLOBALLY_UPDATED=true
         fi
     done
 
     if [ "$UPDATED" = true ]; then
-        echo >> "$LOGFILE"
+        echo
         if [ "$STACK_RUNNING" = true ]; then
-            echo "   Restarting docker-compose in $COMPOSE_FILE..." >> "$LOGFILE"
-            docker compose -f "$COMPOSE_FILE" down >> "$LOGFILE" 2>&1
-            docker compose -f "$COMPOSE_FILE" up -d >> "$LOGFILE" 2>&1
-            echo "   Docker Compose restarted in $COMPOSE_FILE." >> "$LOGFILE"
+            echo "   Restarting docker-compose in $COMPOSE_FILE..."
+            docker compose -f "$COMPOSE_FILE" down || return
+            docker compose -f "$COMPOSE_FILE" up -d || return
+            echo "   Docker Compose restarted in $COMPOSE_FILE."
         else
-            echo "   Stack in $COMPOSE_FILE not running, so not restarted" >> "$LOGFILE"
+            echo "   Stack in $COMPOSE_FILE not running, so not restarted"
         fi
     fi
+    return 0
+}
+
+while IFS= read -r COMPOSE_PATH || [ -n "$COMPOSE_PATH" ]; do
+    # Ignore empty lines and comments
+    [[ -z "$COMPOSE_PATH" || "$COMPOSE_PATH" =~ ^# ]] && continue
+
+    if [ -d "$COMPOSE_PATH" ]; then
+        COMPOSE_FILE="$COMPOSE_PATH/docker-compose.yml"
+        if [ ! -f "$COMPOSE_FILE" ]; then
+            echo "!! docker-compose.yml not found in directory $COMPOSE_PATH, skipping"
+            ERRORS=true
+            continue
+        fi
+    elif [ -f "$COMPOSE_PATH" ]; then
+        COMPOSE_FILE="$COMPOSE_PATH"
+    else
+        echo "!! $COMPOSE_PATH not found, skipping"
+        ERRORS=true
+        continue
+    fi
+
+    # Preserve updates already pulled during an earlier attempt.
+    UPDATED=false
+    STACK_RUNNING=unknown
+    for ATTEMPT in 1 2 3; do
+        echo -e "\n~~ Project $COMPOSE_FILE: attempt $ATTEMPT/3"
+        if update_project; then
+            break
+        else
+            STATUS=$?
+            echo "!! Project $COMPOSE_FILE failed (exit $STATUS), attempt $ATTEMPT/3"
+            if [ "$ATTEMPT" -lt 3 ]; then
+                DELAY=$((ATTEMPT * 30))
+                echo "   Retrying in $DELAY seconds..."
+                sleep "$DELAY"
+            else
+                echo "!! Giving up on $COMPOSE_FILE after 3 attempts; continuing with next project"
+                ERRORS=true
+            fi
+        fi
+    done
 
 done < "$COMPOSE_LIST"
 
-echo -e "\n~~ Pruning obsolete images..." >> "$LOGFILE"
-docker image prune -a -f >> "$LOGFILE" 2>&1
+echo -e "\n~~ Pruning obsolete images..."
+if ! docker image prune -a -f; then
+    echo "!! Failed to prune obsolete images"
+    ERRORS=true
+fi
 
-echo -e "\n-> Completed! <-" >> "$LOGFILE"
-echo -e "$(date)\n" >> "$LOGFILE"
+echo -e "\n-> Completed! <-"
+echo -e "$(date)\n"
 
-if [ "$GLOBALLY_UPDATED" = true ]; then
+# Finish writing the log before mail reads it.
+exec 1>&3 2>&4
+if [ "$VERBOSE" = true ]; then
+    wait "$LOG_PID"
+fi
+exec 3>&- 4>&-
+
+if [ "$ERRORS" = true ]; then
+    mail -s "[docker-updater @ $(hostname)] Docker update report - Errors" "$EMAIL" < "$LOGFILE"
+elif [ "$GLOBALLY_UPDATED" = true ]; then
     cat "$LOGFILE" | mail -s "[docker-updater @ $(hostname)] Docker update report - Updates applied" "$EMAIL"
 elif [ -f "$ALWAYS_SEND_REPORT" ]; then
     cat "$LOGFILE" | mail -s "[docker-updater @ $(hostname)] Docker update report" "$EMAIL"
