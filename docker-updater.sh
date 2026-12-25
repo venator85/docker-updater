@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-VERSION="3"
+VERSION="4"
 
 VERBOSE=false
 while getopts ":v" OPTION; do
@@ -54,40 +54,127 @@ echo -e "$(date)\n"
 GLOBALLY_UPDATED=false
 ERRORS=false
 
-update_project() {
+prepare_project() {
     cd "$(dirname "$COMPOSE_FILE")" || return
     COMPOSE_CONFIG=$(docker compose -f "$COMPOSE_FILE" config) || return
-    IMAGES=$(printf '%s\n' "$COMPOSE_CONFIG" | awk '/image:/ {print $2}')
+    IMAGES=$(printf '%s\n' "$COMPOSE_CONFIG" | awk '/image:/ && !seen[$2]++ {print $2}')
 
-    # Keep the original running state if a restart fails after compose down.
-    if [ "$STACK_RUNNING" = unknown ]; then
-        RUNNING_CONTAINERS=$(docker compose -f "$COMPOSE_FILE" ps -q) || return
-        STACK_RUNNING=false
-        [ -z "$RUNNING_CONTAINERS" ] || STACK_RUNNING=true
+    RUNNING_CONTAINERS=$(docker compose -f "$COMPOSE_FILE" ps -q) || return
+    STACK_RUNNING=false
+    [ -z "$RUNNING_CONTAINERS" ] || STACK_RUNNING=true
+    return 0
+}
+
+# Retry-After may be expressed in seconds or as a Go duration (e.g. 1m30s).
+retry_after_seconds() {
+    awk '
+        match(tolower($0), /retry-after:[[:space:]]*[^,[:space:]]+/) {
+            value = substr(tolower($0), RSTART, RLENGTH)
+            sub(/^retry-after:[[:space:]]*/, "", value)
+            seconds = 0
+            if (value ~ /^[0-9]+(\.[0-9]+)?$/) {
+                seconds = value + 0
+            } else {
+                while (match(value, /^[0-9]+(\.[0-9]+)?(h|m|s|ms|us|µs|ns)/)) {
+                    part = substr(value, 1, RLENGTH)
+                    value = substr(value, RLENGTH + 1)
+                    if (part ~ /h$/) seconds += part * 3600
+                    else if (part ~ /ms$/) seconds += part / 1000
+                    else if (part ~ /(us|µs|ns)$/) seconds += 0
+                    else if (part ~ /m$/) seconds += part * 60
+                    else seconds += part
+                }
+            }
+            if (seconds > longest) longest = seconds
+        }
+        END { print int(longest) + (longest > int(longest)) }
+    '
+}
+
+pull_image() {
+    local image="$1" output status attempt delay retry_after max_attempts
+    echo -e "\n~~ Checking updates for $image"
+
+    for attempt in 1 2 3 4 5; do
+        if output=$(docker pull "$image" 2>&1); then
+            if [[ "$output" == *"Status: Downloaded newer image for "* ]]; then
+                echo "!! Image $image updated"
+                UPDATED=true
+                GLOBALLY_UPDATED=true
+            elif [[ "$output" != *"Status: Image is up to date for "* ]]; then
+                printf '%s\n' "$output"
+            fi
+            return 0
+        else
+            status=$?
+        fi
+
+        printf '%s\n' "$output"
+        if printf '%s\n' "$output" | grep -qiE 'toomanyrequests|too many requests|(^|[^[:alnum:]])429([^[:alnum:]]|$)|pull rate limit'; then
+            max_attempts=5
+            # Wait at least a minute, then double the delay with jitter.
+            delay=$((60 * (2 ** (attempt - 1)) + RANDOM % 16))
+            retry_after=$(printf '%s\n' "$output" | retry_after_seconds)
+            if [ "$retry_after" -gt "$delay" ]; then
+                delay=$((retry_after + RANDOM % 16))
+            fi
+        else
+            max_attempts=3
+            delay=$((attempt * 30))
+        fi
+
+        if [ "$attempt" -ge "$max_attempts" ]; then
+            echo "!! Giving up on $image after $attempt attempts (exit $status)"
+            return "$status"
+        fi
+
+        echo "   Retrying $image in $delay seconds (attempt $((attempt + 1))/$max_attempts)..."
+        sleep "$delay"
+    done
+}
+
+restart_project() {
+    local output status
+    echo "   Restarting docker-compose in $COMPOSE_FILE..."
+    if output=$(docker compose -f "$COMPOSE_FILE" down 2>&1 && docker compose -f "$COMPOSE_FILE" up -d 2>&1); then
+        echo "   Docker Compose restarted in $COMPOSE_FILE."
+    else
+        status=$?
+        printf '%s\n' "$output"
+        return "$status"
     fi
+}
+
+retry_project_step() {
+    local attempt status delay
+    for attempt in 1 2 3; do
+        if "$@"; then
+            return 0
+        else
+            status=$?
+        fi
+        echo "!! Project $COMPOSE_FILE failed (exit $status), attempt $attempt/3"
+        if [ "$attempt" -eq 3 ]; then
+            return "$status"
+        fi
+        delay=$((attempt * 30))
+        echo "   Retrying in $delay seconds..."
+        sleep "$delay"
+    done
+}
+
+update_project() {
+    UPDATED=false
+    retry_project_step prepare_project || return
 
     for IMAGE in $IMAGES; do
-        echo -e "\n~~ Checking updates for $IMAGE"
-        BEFORE_IMAGES=$(docker images --format '{{.Repository}}:{{.Tag}}@{{.Digest}}') || return
-        BEFORE=$(printf '%s\n' "$BEFORE_IMAGES" | grep "^$IMAGE" || true)
-        docker pull "$IMAGE" || return
-        AFTER_IMAGES=$(docker images --format '{{.Repository}}:{{.Tag}}@{{.Digest}}') || return
-        AFTER=$(printf '%s\n' "$AFTER_IMAGES" | grep "^$IMAGE" || true)
-
-        if [[ "$BEFORE" != "$AFTER" ]]; then
-            echo "!! Image $IMAGE updated"
-            UPDATED=true
-            GLOBALLY_UPDATED=true
-        fi
+        pull_image "$IMAGE" || return
     done
 
     if [ "$UPDATED" = true ]; then
         echo
         if [ "$STACK_RUNNING" = true ]; then
-            echo "   Restarting docker-compose in $COMPOSE_FILE..."
-            docker compose -f "$COMPOSE_FILE" down || return
-            docker compose -f "$COMPOSE_FILE" up -d || return
-            echo "   Docker Compose restarted in $COMPOSE_FILE."
+            retry_project_step restart_project || return
         else
             echo "   Stack in $COMPOSE_FILE not running, so not restarted"
         fi
@@ -114,31 +201,18 @@ while IFS= read -r COMPOSE_PATH || [ -n "$COMPOSE_PATH" ]; do
         continue
     fi
 
-    # Preserve updates already pulled during an earlier attempt.
-    UPDATED=false
-    STACK_RUNNING=unknown
-    for ATTEMPT in 1 2 3; do
-        echo -e "\n~~ Project $COMPOSE_FILE: attempt $ATTEMPT/3"
-        if update_project; then
-            break
-        else
-            STATUS=$?
-            echo "!! Project $COMPOSE_FILE failed (exit $STATUS), attempt $ATTEMPT/3"
-            if [ "$ATTEMPT" -lt 3 ]; then
-                DELAY=$((ATTEMPT * 30))
-                echo "   Retrying in $DELAY seconds..."
-                sleep "$DELAY"
-            else
-                echo "!! Giving up on $COMPOSE_FILE after 3 attempts; continuing with next project"
-                ERRORS=true
-            fi
-        fi
-    done
+    if ! update_project; then
+        echo "!! Giving up on $COMPOSE_FILE; continuing with next project"
+        ERRORS=true
+    fi
 
 done < "$COMPOSE_LIST"
 
 echo -e "\n~~ Pruning obsolete images..."
-if ! docker image prune -a -f; then
+if PRUNE_OUTPUT=$(docker image prune -a -f 2>&1); then
+    printf '%s\n' "$PRUNE_OUTPUT" | awk '/^Total reclaimed space:/ {print}'
+else
+    printf '%s\n' "$PRUNE_OUTPUT" | awk '!/^(Deleted Images:|untagged:|deleted:|[[:space:]]*$)/'
     echo "!! Failed to prune obsolete images"
     ERRORS=true
 fi
@@ -154,9 +228,9 @@ fi
 exec 3>&- 4>&-
 
 if [ "$ERRORS" = true ]; then
-    mail -s "[docker-updater @ $(hostname)] Docker update report - Errors" "$EMAIL" < "$LOGFILE"
+    mail -s "‼️ [docker-updater @ $(hostname)] Docker update report - Errors" "$EMAIL" < "$LOGFILE"
 elif [ "$GLOBALLY_UPDATED" = true ]; then
-    cat "$LOGFILE" | mail -s "[docker-updater @ $(hostname)] Docker update report - Updates applied" "$EMAIL"
+    mail -s "✅ [docker-updater @ $(hostname)] Docker update report - Updates applied" "$EMAIL" < "$LOGFILE"
 elif [ -f "$ALWAYS_SEND_REPORT" ]; then
-    cat "$LOGFILE" | mail -s "[docker-updater @ $(hostname)] Docker update report" "$EMAIL"
+    mail -s "✅ [docker-updater @ $(hostname)] Docker update report" "$EMAIL" < "$LOGFILE"
 fi

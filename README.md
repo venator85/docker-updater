@@ -2,7 +2,13 @@
 
 This script operates on the Docker Compose containers specified in the configuration file, pulling the latest updates for the container images in the stack. If any updates are found, it **restarts the entire Docker Compose stack** to apply the changes. The obsolete images are pruned automatically.
 
-Additionally, it logs the process and sends an email notification when a restart occurs.
+It also sends an email report when images are updated or an operation fails. Reports show the check for each image, a single line for each update, details of failed operations, and the total space reclaimed by pruning. The subject starts with ✅ if the run completes successfully or ‼️ if any operation fails after exhausting its retries.
+
+## Registry rate limits
+
+When a registry returns `toomanyrequests` or HTTP 429, the script retries the affected image up to four times with exponential backoff (at least 60, 120, 240 and 480 seconds, plus random jitter). A longer `Retry-After` delay reported by the registry is respected. Other pull failures are retried up to twice.
+
+For Docker Hub pull quotas, run `docker login` as the user that runs the script and [check the Docker Hub pull limits](https://docs.docker.com/docker-hub/usage/pulls/). LinuxServer.io's `lscr.io` currently redirects requests to GitHub Container Registry. If the redirect service is the source of the problem, you can use `ghcr.io/linuxserver/<image>:<tag>` directly in your Compose file. See the [LinuxServer.io FAQ](https://docs.linuxserver.io/faq/#what-is-lscrio) and the [GitHub Container Registry authentication instructions](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry).
 
 ## Prerequisites
 
