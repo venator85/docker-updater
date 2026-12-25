@@ -1,6 +1,6 @@
 # docker-updater
 
-This script operates on the Docker Compose containers specified in the configuration file, pulling the latest updates for the container images in the stack. If any updates are found, it **restarts the entire Docker Compose stack** to apply the changes. The obsolete images are pruned automatically.
+This script operates on the running Docker Compose stacks specified in the configuration file, pulling the latest updates for their container images. Stacks without running containers are skipped. If any updates are found, it **restarts the entire Docker Compose stack** to apply the changes. The obsolete images are pruned automatically.
 
 It also sends an email report when images are updated or an operation fails. Reports show the check for each image, a single line for each update, details of failed operations, and the total space reclaimed by pruning. The subject starts with ✅ if the run completes successfully or ‼️ if any operation fails after exhausting its retries.
 

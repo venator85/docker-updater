@@ -56,12 +56,13 @@ ERRORS=false
 
 prepare_project() {
     cd "$(dirname "$COMPOSE_FILE")" || return
+    RUNNING_CONTAINERS=$(docker compose -f "$COMPOSE_FILE" ps -q) || return
+    if [ -z "$RUNNING_CONTAINERS" ]; then
+        return 0
+    fi
+
     COMPOSE_CONFIG=$(docker compose -f "$COMPOSE_FILE" config) || return
     IMAGES=$(printf '%s\n' "$COMPOSE_CONFIG" | awk '/image:/ && !seen[$2]++ {print $2}')
-
-    RUNNING_CONTAINERS=$(docker compose -f "$COMPOSE_FILE" ps -q) || return
-    STACK_RUNNING=false
-    [ -z "$RUNNING_CONTAINERS" ] || STACK_RUNNING=true
     return 0
 }
 
@@ -166,6 +167,10 @@ retry_project_step() {
 update_project() {
     UPDATED=false
     retry_project_step prepare_project || return
+    if [ -z "$RUNNING_CONTAINERS" ]; then
+        echo -e "\n~~ Stack in $COMPOSE_FILE not running, skipping updates"
+        return 0
+    fi
 
     for IMAGE in $IMAGES; do
         pull_image "$IMAGE" || return
@@ -173,11 +178,7 @@ update_project() {
 
     if [ "$UPDATED" = true ]; then
         echo
-        if [ "$STACK_RUNNING" = true ]; then
-            retry_project_step restart_project || return
-        else
-            echo "   Stack in $COMPOSE_FILE not running, so not restarted"
-        fi
+        retry_project_step restart_project || return
     fi
     return 0
 }
